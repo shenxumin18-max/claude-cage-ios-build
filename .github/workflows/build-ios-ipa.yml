@@ -1,0 +1,111 @@
+name: Build Claude Cage iOS IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Claude Cage 版本标签或分支（如 v0.2.9 或 main）"
+        required: true
+        default: "v0.2.9"
+        type: string
+      bundle_id:
+        description: "自定义 Bundle ID（留空则自动用你的 GitHub 用户名生成唯一 ID）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Clone official Lee-xeo/Claude-Cage
+        env:
+          TARGET_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TARGET_REF" https://github.com/Lee-xeo/Claude-Cage.git src
+          echo "Checked out $(git -C src rev-parse --short HEAD) ($TARGET_REF)"
+
+      - name: Set up Go (from mobile/bindings/go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/mobile/bindings/go.mod
+          cache: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve unique Bundle ID
+        id: meta
+        env:
+          INPUT_BUNDLE_ID: ${{ inputs.bundle_id }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_BUNDLE_ID" ]]; then
+            bundle_id="$INPUT_BUNDLE_ID"
+          else
+            slug="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+            [[ -n "$slug" ]] || slug="personal"
+            bundle_id="io.github.${slug}.claude-cage.mobile"
+          fi
+          version="$(tr -d '[:space:]' < src/VERSION)"
+          echo "bundle_id=$bundle_id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Using Bundle ID: $bundle_id (Version: $version)"
+
+      - name: Install UI dependencies & build iOS framework/assets
+        env:
+          CAGE_APP_ID: ${{ steps.meta.outputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          cd src
+          npm ci --prefix ui
+          bash mobile/build.sh ios
+
+      - name: Build unsigned Release app & package IPA
+        env:
+          CAGE_APP_ID: ${{ steps.meta.outputs.bundle_id }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd src/mobile
+          xcodebuild -project ios/CageMobile.xcodeproj \
+            -target CageMobile \
+            -sdk iphoneos \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CAGE_APP_ID="$CAGE_APP_ID" \
+            SYMROOT="$PWD/.build/ios/release-products" \
+            OBJROOT="$PWD/.build/ios/release-obj" \
+            build
+
+          app_path=".build/ios/release-products/Release-iphoneos/CageMobile.app"
+          test -x "$app_path/CageMobile"
+          plutil -p "$app_path/Info.plist"
+
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$app_path" dist/Payload/CageMobile.app
+          ipa_name="CageMobile-${APP_VERSION}-unsigned.ipa"
+          (cd dist && zip -qry "../${ipa_name}" Payload)
+          ls -lh "${ipa_name}"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CageMobile-${{ steps.meta.outputs.version }}-unsigned-ipa
+          path: src/mobile/CageMobile-*.ipa
+          if-no-files-found: error
+          retention-days: 14
